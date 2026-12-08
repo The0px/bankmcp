@@ -39,12 +39,16 @@ function fingerprint(t: Transaction, signed: number, counterparty?: string, desc
 }
 
 export function simplifyTransaction(t: Transaction): SimpleTransaction {
-  const signed = Number(t.transaction_amount.amount) * (t.credit_debit_indicator === "DBIT" ? -1 : 1);
+  const amount = Number(t.transaction_amount.amount);
+  const isDebit = t.credit_debit_indicator === "DBIT";
+  const signed = isDebit ? -Math.abs(amount) : amount;
+  // Keep the existing fallback identifiers so a previously seen purchase is not emitted again.
+  const fingerprintAmount = isDebit ? -amount : amount;
   const counterparty = (t.credit_debit_indicator === "DBIT" ? t.creditor?.name : t.debtor?.name) || undefined;
   const description = [t.remittance_information?.join(" "), t.bank_transaction_code?.description, t.note].find((s) => s && s.trim()) || undefined;
   const other = t.credit_debit_indicator === "DBIT" ? t.creditor_account : t.debtor_account;
   return {
-    id: t.entry_reference || fingerprint(t, signed, counterparty, description),
+    id: t.entry_reference || fingerprint(t, fingerprintAmount, counterparty, description),
     date: t.booking_date || t.value_date || t.transaction_date || "",
     value_date: t.value_date && t.value_date !== t.booking_date ? t.value_date : undefined,
     amount: round2(signed),

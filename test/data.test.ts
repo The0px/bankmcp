@@ -141,3 +141,11 @@ test("monthly totals leave out transfers and split by month and currency", () =>
     { month: "2026-09", currency: "EUR", money_in: 0, money_out: -25.5, net: -25.5, count: 1 },
   ]);
 });
+
+test("a debit sent with a negative sign remains an expense without changing its prior fallback ID", () => {
+  const debit: Transaction = { ...coffee, transaction_amount: { amount: "-45.00", currency: "DKK" } };
+  const transaction = simplifyTransaction(debit);
+  assert.equal(transaction.amount, -45);
+  // Before the sign correction the fallback fingerprint for this exact input used +45.
+  assert.equal(transaction.id, "e63b7f182ea80f77");
+});

@@ -93,3 +93,73 @@ test("a tool error returned to the assistant omits the Enable Banking body", asy
     globalThis.fetch = original;
   }
 });
+
+test("only a structured ended-session code confirms expired consent", () => {
+  assert.equal(new EnableBankingError(429, '{"error":"EXPIRED_SESSION"}').consentGone, false);
+  assert.equal(new EnableBankingError(403, '{"error":"permission denied","detail":"consent"}').consentGone, false);
+  assert.equal(new EnableBankingError(410, '{"error":"CLOSED_SESSION"}').consentGone, true);
+  assert.equal(new EnableBankingError(400, '{"error":"ASPSP_RATE_LIMIT_EXCEEDED"}').rateLimited, true);
+  const retry = new EnableBankingError(429, JSON.stringify({ error: SECRET }), "120");
+  assert.match(publicEnableBankingError(retry), /120 seconds/);
+  assert.equal(publicEnableBankingError(retry).includes(SECRET), false);
+});
+
+test("balance tool preserves consent on a rate limit and confirms ambiguous refusals", async () => {
+  const original = globalThis.fetch;
+  const sessionId = "test-bank-session";
+  const uid = "test-bank-current";
+  store().addSession({
+    session_id: sessionId,
+    aspsp: { name: "Test Bank", country: "BE" },
+    psu_type: "personal",
+    access: { valid_until: "2030-01-01T00:00:00Z" },
+    accounts: [{ uid, currency: "EUR", identification_hash: "test-bank-current-hash" }],
+  });
+  let accountStatus = 429;
+  let bankStatus = "AUTHORIZED";
+  let statusChecks = 0;
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === `/sessions/${sessionId}`) {
+      statusChecks++;
+      return Response.json({ status: bankStatus });
+    }
+    assert.equal(url.pathname, `/accounts/${uid}/balances`);
+    if (accountStatus === 200) return Response.json({ balances: [] });
+    return Response.json({ error: accountStatus === 429 ? "ASPSP_RATE_LIMIT_EXCEEDED" : "ACCESS_DENIED", detail: SECRET }, {
+      status: accountStatus,
+      headers: { "Retry-After": "42" },
+    });
+  };
+  const server = createServer();
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test-status", version: "1" });
+  try {
+    await Promise.all([server.connect(a), client.connect(b)]);
+    const balance = () => client.callTool({ name: "get_balances", arguments: { account: uid } });
+    const retry = await balance();
+    assert.equal(retry.isError, true);
+    assert.match(JSON.stringify(retry), /42 seconds/);
+    assert.equal(JSON.stringify(retry).includes(SECRET), false);
+    assert.equal(statusChecks, 0);
+    assert.equal(store().data.sessions[sessionId]?.status, "AUTHORIZED");
+
+    accountStatus = 403;
+    assert.equal((await balance()).isError, true);
+    assert.equal(statusChecks, 1);
+    assert.equal(store().data.sessions[sessionId]?.status, "AUTHORIZED");
+
+    bankStatus = "EXPIRED";
+    assert.match(JSON.stringify(await balance()), /start_consent/);
+    assert.equal(statusChecks, 2);
+    assert.equal(store().data.sessions[sessionId]?.status, "EXPIRED");
+
+    accountStatus = 200;
+    assert.notEqual((await balance()).isError, true);
+    assert.equal(store().data.sessions[sessionId]?.status, "AUTHORIZED");
+  } finally {
+    globalThis.fetch = original;
+    await client.close();
+    store().removeSession(sessionId);
+  }
+});
