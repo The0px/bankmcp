@@ -83,23 +83,37 @@ export interface Application {
   active: boolean;
 }
 
+const CONSENT_GONE_CODES = new Set(["EXPIRED_SESSION", "CLOSED_SESSION", "REVOKED_SESSION", "SESSION_DOES_NOT_EXIST"]);
+const TERMINAL_CONSENT_STATUSES = new Set(["EXPIRED", "CLOSED", "REVOKED"]);
+
 export class EnableBankingError extends Error {
   status: number;
   body: string;
-  constructor(status: number, body: string) {
+  readonly code?: string;
+  readonly retryAfterSeconds?: number;
+  constructor(status: number, body: string, retryAfter?: string | null) {
     // The body stays on `.body` for server-side classification. It is not part of
     // the message, so a log of the error object does not repeat tokens from it.
     super(`Enable Banking API ${status}`);
     this.status = status;
     this.body = body;
+    try {
+      const parsed = JSON.parse(body) as { error?: unknown } | null;
+      if (typeof parsed?.error === "string") this.code = parsed.error;
+    } catch { /* No structured error code. */ }
+    const delay = retryAfter?.trim() ?? "";
+    if (/^\d{1,6}$/.test(delay) && Number(delay) <= 7 * 86_400) this.retryAfterSeconds = Number(delay);
   }
   /** True when Enable Banking refuses because the application has not been activated yet. */
   get applicationInactive(): boolean {
     return this.status === 403 && /not active/i.test(this.body);
   }
-  /** True when the bank consent behind this call is no longer usable. */
+  get rateLimited(): boolean {
+    return this.status === 429 || this.code === "ASPSP_RATE_LIMIT_EXCEEDED";
+  }
+  /** Only a structured session error confirms a lost consent. */
   get consentGone(): boolean {
-    return this.status === 401 || this.status === 403 || this.status === 410 || /session|consent|expired|revoked/i.test(this.body);
+    return !this.rateLimited && this.code !== undefined && CONSENT_GONE_CODES.has(this.code);
   }
 }
 
@@ -107,6 +121,10 @@ const SECRETISH = /bearer|\btoken\b|eyJ|pem|secret|authorization/i;
 
 /** Safe to show an AI client or a browser. Never includes the upstream body. */
 export function publicEnableBankingError(err: EnableBankingError): string {
+  if (err.rateLimited) {
+    const wait = err.retryAfterSeconds;
+    return "The bank is temporarily limiting requests. " + (wait === undefined ? "Try again later." : `Retry after ${wait} seconds.`);
+  }
   return `Enable Banking returned ${err.status}.`;
 }
 
@@ -160,7 +178,7 @@ async function api<T>(method: string, path: string, body?: unknown, query?: Reco
     body: body ? JSON.stringify(body) : undefined,
   });
   const text = await res.text();
-  if (!res.ok) throw new EnableBankingError(res.status, text);
+  if (!res.ok) throw new EnableBankingError(res.status, text, res.headers.get("retry-after"));
   return (text ? JSON.parse(text) : {}) as T;
 }
 
@@ -174,7 +192,7 @@ export async function checkApplication(appId: string, pem: string): Promise<Appl
   const jwt = signJwt(appId, createPrivateKey(pem), Math.floor(Date.now() / 1000));
   const res = await fetch(new URL("/application", config.apiBase), { headers: { Authorization: `Bearer ${jwt}`, Accept: "application/json" } });
   const text = await res.text();
-  if (!res.ok) throw new EnableBankingError(res.status, text);
+  if (!res.ok) throw new EnableBankingError(res.status, text, res.headers.get("retry-after"));
   return JSON.parse(text) as Application;
 }
 
@@ -205,3 +223,16 @@ export const eb = {
       continuation_key: opts.continuationKey,
     }),
 };
+
+/** Cross-check an ambiguous account refusal without changing the consent. An unavailable check proves nothing. */
+export async function confirmedConsentEnd(sessionId: string, err: EnableBankingError): Promise<string | undefined> {
+  if (err.rateLimited || err.applicationInactive) return;
+  if (err.consentGone) return "EXPIRED";
+  if (![401, 403, 410].includes(err.status)) return;
+  try {
+    const { status } = await eb.getSession(sessionId);
+    if (TERMINAL_CONSENT_STATUSES.has(status)) return status;
+  } catch (statusError) {
+    if (statusError instanceof EnableBankingError && statusError.consentGone) return "EXPIRED";
+  }
+}

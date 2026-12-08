@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { config, isConfigured } from "./config.ts";
-import { eb, EnableBankingError, logSafeDetail, publicEnableBankingError } from "./enablebanking.ts";
+import { confirmedConsentEnd, eb, EnableBankingError, logSafeDetail, publicEnableBankingError } from "./enablebanking.ts";
 import { pendingAuthIsLive, store, type StoredAccount, type WatchRule } from "./store.ts";
 import {
   daysAgo,
@@ -73,20 +73,33 @@ export function resolveAccount(ref: string): StoredAccount {
   throw new ToolError(`No account "${ref}". Call list_accounts for the uids and labels.`);
 }
 
-/** Runs a bank call and turns an expired consent into a clear next step. */
+/** Runs a bank call and asks for re-consent only after the bank confirms the old consent ended. */
 async function withAccount<T>(ref: string, fn: (a: StoredAccount) => Promise<T>): Promise<T> {
   const account = resolveAccount(ref);
+  function setStatus(status: string) {
+    const state = store();
+    const current = state.data.sessions[account.session_id];
+    if (!current || current.status === status) return;
+    state.update((d) => {
+      const session = d.sessions[account.session_id];
+      if (session) session.status = status;
+    });
+  }
   try {
-    return await fn(account);
+    const result = await fn(account);
+    // A successful read clears an EXPIRED flag set by older false positives.
+    if (store().data.sessions[account.session_id]?.status === "EXPIRED") setStatus("AUTHORIZED");
+    return result;
   } catch (err) {
-    if (err instanceof EnableBankingError && err.consentGone) {
-      const session = store().data.sessions[account.session_id];
-      if (session) store().update((d) => void (d.sessions[session.id]!.status = "EXPIRED"));
-      throw new ToolError(
-        `The bank consent for ${session?.bank.name ?? "this account"} is no longer valid (${err.status}). Run start_consent for that bank again; the account keeps its label and watches.`,
-      );
-    }
-    throw err;
+    if (!(err instanceof EnableBankingError) || err.applicationInactive) throw err;
+    if (err.rateLimited) throw new ToolError(publicEnableBankingError(err));
+    const status = await confirmedConsentEnd(account.session_id, err);
+    if (!status) throw err;
+    const session = store().data.sessions[account.session_id];
+    setStatus(status);
+    throw new ToolError(
+      `The bank consent for ${session?.bank.name ?? "this account"} is no longer valid (${err.status}). Run start_consent for that bank again; the account keeps its label and watches.`,
+    );
   }
 }
 
@@ -395,7 +408,7 @@ export function registerTools(server: McpServer, opts: { attestOnly?: boolean } 
       try {
         await eb.deleteSession(session_id);
       } catch (err) {
-        if (!(err instanceof EnableBankingError && err.consentGone)) throw err;
+        if (!(err instanceof EnableBankingError) || !(await confirmedConsentEnd(session_id, err))) throw err;
       }
       store().update((d) => {
         for (const w of Object.values(d.watches)) if (d.accounts[w.account]?.session_id === session_id) delete d.watches[w.id];
@@ -428,7 +441,7 @@ export function registerTools(server: McpServer, opts: { attestOnly?: boolean } 
           const b = simplifyBalances(await eb.getBalances(a.uid));
           out.push({ ...base, booked: b.booked, available: b.available, balance_date: b.reference_date });
         } catch (err) {
-          out.push({ ...base, balance_error: err instanceof EnableBankingError ? `${err.status}${err.consentGone ? " (consent expired, run start_consent)" : ""}` : String(err) });
+          out.push({ ...base, balance_error: err instanceof EnableBankingError ? `${publicEnableBankingError(err)}${err.consentGone ? " The consent ended; run start_consent." : ""}` : String(err) });
         }
       }
       if (!out.length) return json({ accounts: [], hint: "No accounts linked yet. Use start_consent to connect a bank." });
