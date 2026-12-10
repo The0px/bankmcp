@@ -1,20 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { store } from "./store.ts";
 
 const text = (t: string) => ({ messages: [{ role: "user" as const, content: { type: "text" as const, text: t } }] });
-
-function accountsContext(): string {
-  const s = store();
-  const accounts = s.accounts();
-  if (!accounts.length) return "No bank accounts are linked yet.";
-  return (
-    "Linked accounts:\n" +
-    accounts
-      .map((a) => `- ${a.label ?? a.name ?? a.product ?? "account"} (uid ${a.uid}, ${a.currency}, ${s.data.sessions[a.session_id]?.bank.name ?? "?"})`)
-      .join("\n")
-  );
-}
 
 export function registerPrompts(server: McpServer): void {
   server.registerPrompt(
@@ -28,12 +15,10 @@ export function registerPrompts(server: McpServer): void {
       text(
         `Help me connect ${bank ? `my bank "${bank}"` : "a bank"} to this server.
 
-1. If the exact bank name is unclear, call list_banks (optionally with search) and let me pick.
+1. Call list_accounts first to check what is already linked. If the exact bank name is unclear, call list_banks (optionally with search) and let me pick.
 2. Call start_consent with the exact name. Show me the URL as a plain link and tell me to open it, log in at the bank and approve read-only access. Mention how long the consent lasts.
 3. When I say I am done, call consent_status and list_accounts. Summarise what got linked.
-4. Suggest a short label for each account based on its name and product, and offer to set them with set_account_label so I can refer to accounts by name.
-
-${accountsContext()}`,
+4. Suggest a short label for each account based on its name and product, and offer to set them with set_account_label so I can refer to accounts by name.`,
       ),
   );
 
@@ -53,9 +38,7 @@ ${accountsContext()}`,
 3. Main currency is the one my income arrives in and my cards are paid from, not an empty travel wallet. Quote and rank in it. Do not invent exchange rates. If a charge was billed in another currency, keep the billed currency; show both only for a currency-fee finding.
 4. Scan for: (a) running short: project the next low point from the usual cadence of income and bills, and flag overdraft or failed-payment risk if the booked balance looks tight. (b) needless cost: duplicates (same name, same amount, days apart), recurring charges that look forgotten or are new, a merchant whose amount stepped up, avoidable currency or card fees. (c) changed without asking: a regular debit rose, a regular credit shrank or missed, a new regular payment appeared. For each: amount at stake per month or per year, urgency (cash-tight first), confidence (low when names are vague or the history is short).
 5. Output at most three findings, most expensive or most urgent first, and say in one line if you dropped others. Each finding: one sentence of fact, the amount, the confidence, then one concrete action (cancel, query this charge, top up before a date, connect the account a bill suggests). Give an estimated monthly or yearly saving when the finding is a cost; for running short, give a date instead. If nothing is worth doing, say so in one line and ask one useful question.
-6. Offer, not perform: subscription-audit for the full recurring table, unusual-transactions if I suspect something is wrong beyond these three, build-budget if I want a plan.
-
-${accountsContext()}`,
+6. Offer, not perform: subscription-audit for the full recurring table, unusual-transactions if I suspect something is wrong beyond these three, build-budget if I want a plan.`,
       ),
   );
 
@@ -76,9 +59,7 @@ Steps:
 3. Identify transfers between my own accounts: same amount, opposite sign, within two days, across two of my accounts. Exclude both legs from income and spending.
 4. Categorise the rest. If a categorisation skill or rules file is available, use it; otherwise use sensible categories (housing, groceries, transport, eating out, subscriptions, shopping, health, kids, travel, income, other).
 5. Present: total income, total spending, net, savings rate; a table of spending by category with the share of total; the ten largest single expenses; recurring items you noticed. Amounts in the account currency, no decimals.
-6. Close with two or three observations worth acting on. Be concrete and short.
-
-${accountsContext()}`,
+6. Close with two or three observations worth acting on. Be concrete and short.`,
       ),
   );
 
@@ -97,9 +78,7 @@ ${accountsContext()}`,
 2. Find debits that repeat with a regular cadence (monthly, quarterly, yearly) from the same counterparty or with the same description. Card payments to the same merchant with slightly varying amounts still count.
 3. For each: name, cadence, latest amount, yearly cost, first seen, and whether the amount went up during the period.
 4. Flag: subscriptions that started in the last two months, price increases, duplicates (same service charged twice), and anything that looks unused or forgotten.
-5. Present a table sorted by yearly cost, the total per year, and a short list of candidates to cancel with the yearly saving for each.
-
-${accountsContext()}`,
+5. Present a table sorted by yearly cost, the total per year, and a short list of candidates to cancel with the yearly saving for each.`,
       ),
   );
 
@@ -116,9 +95,7 @@ ${accountsContext()}`,
 
 1. Call list_accounts, then for each current account get_transactions for the last ${days ?? "30"} days and, for comparison, the 90 days before that.
 2. Report: single debits far larger than that counterparty's usual amount or than my typical spending; possible duplicate charges (same counterparty, same amount, within three days); counterparties that never appeared in the comparison period; incoming payments that are not salary or transfers from my own accounts; pending transactions older than a week.
-3. For every item give date, account, counterparty, amount and a one-line reason it stood out. Skip anything that is clearly normal. If nothing is unusual, say so in one sentence.
-
-${accountsContext()}`,
+3. For every item give date, account, counterparty, amount and a one-line reason it stood out. Skip anything that is clearly normal. If nothing is unusual, say so in one sentence.`,
       ),
   );
   server.registerPrompt(
@@ -141,9 +118,7 @@ ${accountsContext()}`,
 4. For each category give the monthly average and the range, and mark it fixed (rent, mortgage, insurance, subscriptions) or variable. Add a monthly reserve for bills that come quarterly or yearly.
 5. Propose the budget: fixed items at their actual level, variable items at a realistic target, and show what the total leaves for saving against income. If a savings target was given and the numbers do not reach it, say which two or three variable categories would have to move, and by how much.
 6. Present it as one table (category, average, proposed budget, fixed or variable), then the totals: income, budget, saving per month. Whole numbers in the account currency.
-7. Offer two follow-ups: create_watch on the everyday account with a balance floor, and turning the budget into an artifact page that I can check against each month.
-
-${accountsContext()}`,
+7. Offer two follow-ups: create_watch on the everyday account with a balance floor, and turning the budget into an artifact page that I can check against each month.`,
       ),
   );
 }
