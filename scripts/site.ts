@@ -6,6 +6,7 @@
 //   node scripts/site.ts
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { HOW_SECTION, NOT_SECTION, pages, type Page } from "./site/pages.ts";
+import { stringifyForInlineScript } from "./site/json.ts";
 
 const SITE = "https://bankmcp.dk";
 const GITHUB = "https://github.com/noskillish/bankmcp";
@@ -151,7 +152,7 @@ ${ICONS}
 ${style}
 ${PAGE_CSS}
 <script type="application/ld+json">
-${JSON.stringify(ld, null, 1)}
+${stringifyForInlineScript(ld, 1)}
 </script>
 </head>
 <body>
