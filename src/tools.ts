@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { config, isConfigured } from "./config.ts";
-import { confirmedConsentEnd, eb, EnableBankingError, logSafeDetail, publicEnableBankingError } from "./enablebanking.ts";
+import { eb, EnableBankingError, rateLimitMessage, sessionLost, logSafeDetail, publicEnableBankingError } from "./enablebanking.ts";
 import { pendingAuthIsLive, store, type StoredAccount, type WatchRule } from "./store.ts";
 import {
   daysAgo,
@@ -73,33 +73,37 @@ export function resolveAccount(ref: string): StoredAccount {
   throw new ToolError(`No account "${ref}". Call list_accounts for the uids and labels.`);
 }
 
-/** Runs a bank call and asks for re-consent only after the bank confirms the old consent ended. */
+/** Runs a bank call and turns a lost consent or a rate limit into a clear next step. */
 async function withAccount<T>(ref: string, fn: (a: StoredAccount) => Promise<T>): Promise<T> {
   const account = resolveAccount(ref);
-  function setStatus(status: string) {
-    const state = store();
-    const current = state.data.sessions[account.session_id];
-    if (!current || current.status === status) return;
-    state.update((d) => {
+  const setStatus = (status: string) => {
+    if (store().data.sessions[account.session_id]?.status === status) return;
+    store().update((d) => {
       const session = d.sessions[account.session_id];
       if (session) session.status = status;
     });
-  }
+  };
   try {
     const result = await fn(account);
-    // A successful read clears an EXPIRED flag set by older false positives.
-    if (store().data.sessions[account.session_id]?.status === "EXPIRED") setStatus("AUTHORIZED");
+    // A read that worked proves the consent works. Earlier versions could mark a session EXPIRED on a rate limit.
+    setStatus("AUTHORIZED");
     return result;
   } catch (err) {
     if (!(err instanceof EnableBankingError) || err.applicationInactive) throw err;
-    if (err.rateLimited) throw new ToolError(publicEnableBankingError(err));
-    const status = await confirmedConsentEnd(account.session_id, err);
-    if (!status) throw err;
-    const session = store().data.sessions[account.session_id];
-    setStatus(status);
-    throw new ToolError(
-      `The bank consent for ${session?.bank.name ?? "this account"} is no longer valid (${err.status}). Run start_consent for that bank again; the account keeps its label and watches.`,
-    );
+    const bank = store().data.sessions[account.session_id]?.bank.name ?? "The bank";
+    if (err.rateLimited) throw new ToolError(rateLimitMessage(bank, err));
+    const lost = await sessionLost(account.session_id, err);
+    if (!lost) {
+      // Refused, yet the consent stands. Said without the body, which can carry the bank's own text.
+      if (err.status === 401 || err.status === 403 || err.status === 410) {
+        throw new ToolError(
+          `${bank} refused the request (${err.summary}), but no loss of consent was confirmed. Try again later; if this persists, check consent_status before renewing.`,
+        );
+      }
+      throw err;
+    }
+    setStatus(lost);
+    throw new ToolError(`The bank consent for ${bank} is no longer valid (${err.summary}, session ${lost}). Run start_consent for that bank again; the account keeps its label and watches.`);
   }
 }
 
@@ -278,7 +282,12 @@ function registerAttestation(server: McpServer): void {
       let sufficient: boolean | null = null;
       if (min_balance !== undefined) {
         // One balance read, the same call get_balances makes. Only the comparison leaves this function.
-        const balances = await withAccount(account.uid, async (a) => simplifyBalances(await eb.getBalances(a.uid)));
+        // The caller is a third party. It learns that the bank could not be read, never why: not the bank's own
+        // words, and not the advice meant for the owner (reconnect the bank, activate the application).
+        const balances = await withAccount(account.uid, async (a) => simplifyBalances(await eb.getBalances(a.uid))).catch((err) => {
+          if (err instanceof EnableBankingError || err instanceof ToolError) throw new ToolError("The account's bank could not be read just now, so no threshold can be attested. Try again later.");
+          throw err;
+        });
         if (balances.booked === undefined) throw new ToolError("The bank did not report a booked balance for this account, so no threshold can be attested.");
         sufficient = balances.booked >= min_balance;
       }
@@ -374,7 +383,13 @@ export function registerTools(server: McpServer, opts: { attestOnly?: boolean } 
         let live: string;
         try {
           live = (await eb.getSession(session.id)).status;
-          if (live !== session.status) s.update((d) => void (d.sessions[session.id]!.status = live));
+          if (live !== session.status) {
+            const status = live;
+            s.update((d) => {
+              const stored = d.sessions[session.id];
+              if (stored) stored.status = status;
+            });
+          }
         } catch (err) {
           live = err instanceof EnableBankingError ? `UNKNOWN (${err.status})` : "UNKNOWN";
         }
@@ -404,11 +419,13 @@ export function registerTools(server: McpServer, opts: { attestOnly?: boolean } 
       inputSchema: { session_id: z.string().describe("From consent_status") },
     },
     guard(async ({ session_id }) => {
-      if (!store().data.sessions[session_id]) throw new ToolError("Unknown session_id. See consent_status.");
+      if (!store().session(session_id)) throw new ToolError("Unknown session_id. See consent_status.");
       try {
         await eb.deleteSession(session_id);
       } catch (err) {
-        if (!(err instanceof EnableBankingError) || !(await confirmedConsentEnd(session_id, err))) throw err;
+        // Forget the bank here only when the consent is really over at Enable Banking. Otherwise it would live on
+        // there with no record of it on this server.
+        if (!(err instanceof EnableBankingError) || !(await sessionLost(session_id, err))) throw err;
       }
       store().update((d) => {
         for (const w of Object.values(d.watches)) if (d.accounts[w.account]?.session_id === session_id) delete d.watches[w.id];
@@ -438,10 +455,10 @@ export function registerTools(server: McpServer, opts: { attestOnly?: boolean } 
           continue;
         }
         try {
-          const b = simplifyBalances(await eb.getBalances(a.uid));
+          const b = await withAccount(a.uid, async () => simplifyBalances(await eb.getBalances(a.uid)));
           out.push({ ...base, booked: b.booked, available: b.available, balance_date: b.reference_date });
         } catch (err) {
-          out.push({ ...base, balance_error: err instanceof EnableBankingError ? `${publicEnableBankingError(err)}${err.consentGone ? " The consent ended; run start_consent." : ""}` : String(err) });
+          out.push({ ...base, balance_error: err instanceof ToolError ? err.message : err instanceof EnableBankingError ? `Enable Banking returned ${err.summary}` : String(err) });
         }
       }
       if (!out.length) return json({ accounts: [], hint: "No accounts linked yet. Use start_consent to connect a bank." });
@@ -458,7 +475,10 @@ export function registerTools(server: McpServer, opts: { attestOnly?: boolean } 
     },
     guard(async ({ account, label }) => {
       const a = resolveAccount(account);
-      store().update((d) => void (d.accounts[a.uid]!.label = label.trim()));
+      store().update((d) => {
+        const stored = d.accounts[a.uid];
+        if (stored) stored.label = label.trim();
+      });
       return json({ ok: true, uid: a.uid, label: label.trim() });
     }),
   );

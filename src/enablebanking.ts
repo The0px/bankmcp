@@ -85,6 +85,10 @@ export interface Application {
 
 const CONSENT_GONE_CODES = new Set(["EXPIRED_SESSION", "CLOSED_SESSION", "REVOKED_SESSION", "SESSION_DOES_NOT_EXIST"]);
 const TERMINAL_CONSENT_STATUSES = new Set(["EXPIRED", "CLOSED", "REVOKED"]);
+// Only expose recognized protocol codes, never an arbitrary error-field string.
+const PUBLIC_ERROR_CODES = new Set([
+  ...CONSENT_GONE_CODES, "ASPSP_RATE_LIMIT_EXCEEDED", "ASPSP_ERROR", "WRONG_REQUEST_PARAMETERS",
+]);
 
 export class EnableBankingError extends Error {
   status: number;
@@ -114,6 +118,10 @@ export class EnableBankingError extends Error {
   /** Only a structured session error confirms a lost consent. */
   get consentGone(): boolean {
     return !this.rateLimited && this.code !== undefined && CONSENT_GONE_CODES.has(this.code);
+  }
+  /** The status and an allowlisted error code; safe for logs and assistant output. */
+  get summary(): string {
+    return `${this.status}${this.code && PUBLIC_ERROR_CODES.has(this.code) ? ` ${this.code}` : ""}`;
   }
 }
 
@@ -224,15 +232,22 @@ export const eb = {
     }),
 };
 
-/** Cross-check an ambiguous account refusal without changing the consent. An unavailable check proves nothing. */
-export async function confirmedConsentEnd(sessionId: string, err: EnableBankingError): Promise<string | undefined> {
-  if (err.rateLimited || err.applicationInactive) return;
-  if (err.consentGone) return "EXPIRED";
-  if (![401, 403, 410].includes(err.status)) return;
+/** Ask the authoritative session endpoint to confirm a terminal status. An unavailable check proves nothing unless the original structured code says the session is gone. */
+export async function sessionLost(sessionId: string, err: EnableBankingError): Promise<string | undefined> {
+  if (err.rateLimited || err.applicationInactive || err.status < 400 || err.status >= 500) return undefined;
   try {
-    const { status } = await eb.getSession(sessionId);
-    if (TERMINAL_CONSENT_STATUSES.has(status)) return status;
-  } catch (statusError) {
-    if (statusError instanceof EnableBankingError && statusError.consentGone) return "EXPIRED";
+    const live = (await eb.getSession(sessionId)).status;
+    if (TERMINAL_CONSENT_STATUSES.has(live)) return live;
+    if (live === "AUTHORIZED") return undefined;
+  } catch (e) {
+    if (e instanceof EnableBankingError && (e.consentGone || (e.status === 404 && !e.rateLimited))) return "EXPIRED";
   }
+  return err.consentGone ? "EXPIRED" : undefined;
+}
+
+/** Give the retry time without echoing any bank error text. */
+export function rateLimitMessage(bank: string, err: EnableBankingError, now = Date.now()): string {
+  const wait = err.retryAfterSeconds;
+  const when = wait !== undefined ? `after ${new Date(now + wait * 1000).toISOString().slice(0, 16)}Z (${wait} seconds)` : "later; banks allow only a few reads a day without the account holder present, so it can take until tomorrow";
+  return `${bank} refused the request because too many were made (${err.summary}). The consent is still valid: do not run start_consent. Try again ${when}.`;
 }
