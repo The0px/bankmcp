@@ -41,6 +41,32 @@ test("credit_missing_by fires on the deadline", () => {
   assert.equal(w.active, false);
 });
 
+test("watch text with a number in it matches whole words", () => {
+  const other = { ...tx("a", 500, "Other Co"), description: "Invoice 21044" };
+  const right = { ...tx("b", 500, "Acme Ltd"), description: "Invoice 1044" };
+
+  const missing = watch({ type: "credit_missing_by", match: "1044", by_date: "2026-09-30" });
+  assert.equal(evaluate(account, [missing], undefined, [other], "2026-09-06").length, 0, "invoice 21044 is not invoice 1044");
+  assert.equal(missing.active, true, "the watch keeps waiting");
+  assert.equal(evaluate(account, [missing], undefined, [other, right], "2026-09-07").length, 1);
+  assert.equal(missing.active, false);
+
+  const credit = watch({ type: "credit_matching", match: "1044" });
+  assert.equal(evaluate(account, [credit], undefined, [other, right]).length, 1);
+});
+
+test("watch text without a number matches inside longer words", () => {
+  const missing = watch({ type: "credit_missing_by", match: "acme", by_date: "2026-09-30" });
+  assert.equal(evaluate(account, [missing], undefined, [tx("a", 500, "ACMECORP ApS")], "2026-09-06").length, 1);
+  assert.equal(missing.active, false);
+
+  const salary = watch({ type: "credit_matching", match: " løn " });
+  assert.equal(evaluate(account, [salary], undefined, [{ ...tx("b", 500, "Employer"), description: "Lønoverførsel" }]).length, 1);
+
+  const blank = watch({ type: "credit_matching", match: " " });
+  assert.equal(evaluate(account, [blank], undefined, [tx("c", 500, "Employer")]).length, 0);
+});
+
 test("credit_matching matches description too and respects min_amount", () => {
   const w = watch({ type: "credit_matching", match: "payout", min_amount: 1000 });
   const txs = [{ ...tx("a", 2500, "STRIPE PAYMENTS"), description: "Stripe payout" }, { ...tx("b", 50, "STRIPE PAYMENTS"), description: "Stripe refund" }];

@@ -294,6 +294,9 @@ bank either way; that part is regulated and unavoidable.
   (`ALLOWED_REDIRECT_HOSTS`), which stops a phishing link from routing your sign-in to
   another site. Using a client not on the list? Add its domain. The sign-in page also names the host you will
   be sent back to.
+- Until setup is finished, this fork refuses network setup unless the operator
+  sets and presents `SETUP_TOKEN` (see [deployment security](SECURITY-DEPLOY.md)).
+  Setup forms from other websites are also refused, including in local mode.
 - Notifications go to one destination only: the `NOTIFY_WEBHOOK_URL` the
   operator sets on the host, and it must be https. A watch cannot name its own
   webhook, so a client or an assistant that has been talked into it cannot
